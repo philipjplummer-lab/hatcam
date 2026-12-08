@@ -1,0 +1,8 @@
+#output from hat_cam.py
+hat_frames/
+hat_*.jpg
+
+#python clutter
+__pycache__/
+*.pyc
+.venv/
