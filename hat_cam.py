@@ -18,7 +18,7 @@ Window controls:
 
 Hats stay on when people turn their heads: turned faces are still followed,
 and if the face disappears (looking away) the hat follows the head's
-appearance for up to --turn-hold seconds.Test edit.
+appearance for up to --turn-hold seconds.
 
 Hats: party, cowboy, crown (princess), tophat, wizard, goggles, cow horns,
 cat ears, and "mix" (a different one per person). Drop your own transparent PNGs into ./hats/ and they appear
