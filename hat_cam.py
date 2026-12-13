@@ -7,11 +7,15 @@ Usage:
     python hat_cam.py --source 0           # laptop webcam, for testing at your desk
     python hat_cam.py --source http://192.168.4.1:81/stream
     python hat_cam.py --hat cowboy         # start with a given hat
+    python hat_cam.py --theme christmas    # Christmas set (auto-on in December)
+    python hat_cam.py --hat santa          # start with a Christmas hat
     python hat_cam.py --fullscreen         # start fullscreen
     python hat_cam.py --headless           # no window; saves frames to ./hat_frames/
 
 Window controls:
     click a hat in the toolbar, or press 1-9 to pick a hat, h = next hat
+    t or the first toolbar button = switch everyday hats <-> Christmas set
+    n = snow on/off (Christmas set)
     f or double-click = fullscreen on the current monitor (Esc leaves it)
     drag the window edges to resize; the video keeps its shape
     d = show raw detections (for tuning), s = save a snapshot, q or Esc = quit
@@ -23,6 +27,12 @@ appearance for up to --turn-hold seconds.
 Hats: party, cowboy, crown (princess), tophat, wizard, goggles, cow horns,
 cat ears, and "mix" (a different one per person). Drop your own transparent PNGs into ./hats/ and they appear
 in the toolbar too (the bottom edge of the PNG sits on the forehead).
+
+Christmas set: reindeer (antlers, ears and a glowing Rudolph nose), santa
+(hat and beard), santa hat, beard, elf hat, star (a Christmas star on a
+headband) and mix, with falling snow. PNGs in ./hats/christmas/ join this set.
+The nose and beard sit on the face, so like the goggles they hide while a
+head is turned away.
 
 Face detection uses OpenCV's YuNet neural network (models/*.onnx, downloaded
 automatically when missing and the laptop has internet). If it is not
@@ -60,10 +70,14 @@ def parse_args():
     p = argparse.ArgumentParser(description="Hats on faces from the Elegoo camera")
     p.add_argument("--source", default=DEFAULT_URL,
                    help="stream URL, video file, or webcam index like 0")
-    p.add_argument("--hat", default="party",
+    p.add_argument("--hat", default=None,
                    help="starting hat: party, cowboy, crown, tophat, wizard, goggles, "
-                        "horns, catears, mix, "
-                        "or the name of a PNG in ./hats/")
+                        "horns, catears, reindeer, santa, santahat, beard, elf, star, "
+                        "mix, or the name of a PNG in ./hats/ (default: first of the theme)")
+    p.add_argument("--theme", choices=["auto", "everyday", "christmas"], default="auto",
+                   help="hat set to start with (auto = Christmas from Dec 1 to Jan 6)")
+    p.add_argument("--no-snow", action="store_true",
+                   help="no falling snow with the Christmas set (toggle with n)")
     p.add_argument("--headless", action="store_true",
                    help="no display window; write frames to --outdir instead")
     p.add_argument("--outdir", default="hat_frames", help="folder for saved frames")
@@ -119,33 +133,30 @@ def cv_version():
     return tuple(int(v) for v in cv2.__version__.split(".")[:2])
 
 
-def find_yunet_model(download=True):
-    """Return a path to a YuNet model this OpenCV can load, downloading one if needed."""
+def find_yunet_models(download=True):
+    """YuNet model files to try, best first. The model that suits this OpenCV is
+    downloaded if it's missing, even when an older one is already on disk: the
+    2022 model does not load on new OpenCV (5.x)."""
     if not hasattr(cv2, "FaceDetectorYN"):
-        return None
+        return []
     keys = ["new", "old"] if cv_version() >= (4, 8) else ["old"]
     models_dir = os.path.join(HERE, "models")
-    for k in keys:
-        path = os.path.join(models_dir, YUNET_MODELS[k][0])
-        if os.path.isfile(path):
-            return path
-    if not download:
-        return None
     name, url = YUNET_MODELS[keys[0]]
     path = os.path.join(models_dir, name)
-    print(f"Downloading face model {name} ...")
-    try:
-        os.makedirs(models_dir, exist_ok=True)
-        with urllib.request.urlopen(url, timeout=10) as r:
-            data = r.read()
-        if len(data) < 100_000:
-            raise ValueError("download too small")
-        with open(path, "wb") as f:
-            f.write(data)
-        return path
-    except Exception as e:  # no internet (e.g. on the car's Wi-Fi)
-        print(f"  could not download ({e}).")
-        return None
+    if download and not os.path.isfile(path):
+        print(f"Downloading face model {name} ...")
+        try:
+            os.makedirs(models_dir, exist_ok=True)
+            with urllib.request.urlopen(url, timeout=10) as r:
+                data = r.read()
+            if len(data) < 100_000:
+                raise ValueError("download too small")
+            with open(path, "wb") as f:
+                f.write(data)
+        except Exception as e:  # no internet (e.g. on the car's Wi-Fi)
+            print(f"  could not download ({e}).")
+    return [p for p in (os.path.join(models_dir, YUNET_MODELS[k][0]) for k in keys)
+            if os.path.isfile(p)]
 
 
 class YuNetDetector:
@@ -194,6 +205,7 @@ class YuNetDetector:
             heads.append(dict(cx=c[0], cy=c[1], d=d, ang=ang, box=(x, y, bw, bh),
                               kind="face", strong=float(f[14]) >= self.min_score,
                               eox=(mid[0] - c[0]) / d, eoy=(mid[1] - c[1]) / d,
+                              nox=(nose[0] - c[0]) / d, noy=(nose[1] - c[1]) / d,
                               frontal=frontal))
         return heads
 
@@ -213,7 +225,7 @@ class HaarDetector:
                                             minSize=(min_face, min_face))
         return [dict(cx=x + w / 2, cy=y + 0.40 * h, d=0.29 * w, ang=0.0,
                      box=(x, y, w, h), kind="face", strong=True,
-                     eox=0.0, eoy=0.0, frontal=1.0)
+                     eox=0.0, eoy=0.0, nox=0.0, noy=0.76, frontal=1.0)
                 for (x, y, w, h) in faces]
 
 
@@ -241,14 +253,13 @@ class BodyDetector:
             heads.append(dict(cx=px + pw / 2, cy=py + 0.10 * ph + 0.55 * head_h,
                               d=0.75 * head_h / 2.4, ang=0.0,
                               box=(px, py, pw, ph), kind="body", strong=True,
-                              eox=0.0, eoy=0.0, frontal=0.0))
+                              eox=0.0, eoy=0.0, nox=0.0, noy=0.7, frontal=0.0))
         return heads
 
 
 def make_face_detector(args):
     if args.detector in ("auto", "yunet"):
-        path = find_yunet_model()
-        if path:
+        for path in find_yunet_models():
             try:
                 det = YuNetDetector(path, args.min_score)
                 det.detect(np.zeros((240, 320, 3), np.uint8))  # fail early, not mid-run
@@ -257,6 +268,10 @@ def make_face_detector(args):
                 print(f"YuNet model {os.path.basename(path)} failed to load: {e}")
         if args.detector == "yunet":
             raise SystemExit("YuNet is not available; try --detector haar")
+        if not hasattr(cv2, "CascadeClassifier"):  # OpenCV 5 has no Haar detector
+            raise SystemExit("No face model works with this OpenCV. Put "
+                             f"{YUNET_MODELS['new'][0]} in models/ (or run once with "
+                             "internet to download it).")
         print("Falling back to the Haar face detector (more false detections). "
               "Run once with internet to fetch the YuNet model into models/.")
     path = find_haar_model() or find_haar_model("haarcascade_frontalface_default.xml")
@@ -493,7 +508,7 @@ class Tracker:
             t["cx"], t["cy"] = nx, ny
             t["d"] += 0.35 * (hd["d"] - t["d"])     # size changes slowly
             t["ang"] += 0.5 * (hd["ang"] - t["ang"])
-            for k in ("eox", "eoy", "frontal"):
+            for k in ("eox", "eoy", "nox", "noy", "frontal"):
                 t[k] += 0.5 * (hd[k] - t[k])
             t["box"], t["kind"], t["via"] = hd["box"], hd["kind"], hd["kind"]
             t["hits"] += 1
@@ -539,14 +554,17 @@ class Tracker:
 # each head every frame (only the small patch under the hat is touched).
 # Sprite units: the wearer's eyes are 100 px apart (head ~240 px wide).
 # `anchor` is the sprite point placed at the hat line, `lift` x eye distance
-# above the eyes.
+# above it. `mode` says where that line is: "head" = the head (follows turned
+# heads too), "eyes" = between the eyes, "face" = the nose tip. Eyes/face
+# sprites are only drawn while the face itself is visible.
+# A hat is a list of layers, drawn in order (e.g. santa = beard + hat).
 # --------------------------------------------------------------------------
 
 class Sprite:
-    def __init__(self, w, h, anchor, lift, on_eyes=False):
+    def __init__(self, w, h, anchor, lift, mode="head"):
         self.bgr = np.zeros((h, w, 3), np.uint8)
         self.a = np.zeros((h, w), np.uint8)
-        self.anchor, self.lift, self.on_eyes = anchor, lift, on_eyes
+        self.anchor, self.lift, self.mode = anchor, lift, mode
 
     def poly(self, pts, color):
         pts = [np.array(p, np.int32) for p in pts]
@@ -569,8 +587,18 @@ class Sprite:
     def outline(self, pts, color, th=3):
         cv2.polylines(self.bgr, [np.array(pts, np.int32)], True, color, th, cv2.LINE_AA)
 
-    def bgra(self):
-        return np.dstack([self.bgr, self.a])
+    def glow(self, mask_fn, color, blur, strength):
+        """Soft halo behind what's drawn so far: mask_fn draws the glow shape."""
+        m = np.zeros_like(self.a)
+        mask_fn(m)
+        g = cv2.GaussianBlur(m, (0, 0), blur).astype(np.float32) * strength
+        g = np.clip(g, 0, 255).astype(np.uint8)
+        under = g > self.a
+        self.bgr[under] = color
+        self.a[under] = g[under]
+
+    def layer(self):
+        return np.dstack([self.bgr, self.a]), self.anchor, self.lift, self.mode
 
 
 def star_points(c, r_out, r_in, n=5, rot=-90):
@@ -686,7 +714,7 @@ def thick_curve(p0, p1, p2, w0, w1, n=24):
 
 def draw_goggles():
     """Chunky round metal goggles with a black strap, worn over the eyes."""
-    s = Sprite(320, 130, anchor=(160, 65), lift=0.0, on_eyes=True)
+    s = Sprite(320, 130, anchor=(160, 65), lift=0.0, mode="eyes")
     metal, dark, glass = (200, 200, 205), (110, 110, 118), (120, 95, 70)
     s.poly([[(0, 45), (320, 45), (320, 85), (0, 85)]], (25, 25, 25))   # strap
     s.line((0, 50), (320, 50), (60, 60, 60), 3)
@@ -739,6 +767,173 @@ def draw_catears():
     return s
 
 
+# ---- Christmas set --------------------------------------------------------
+
+def bezier(p0, p1, p2, n=20):
+    """Points along a quadratic Bezier curve p0 -> p2, pulled towards p1."""
+    p0, p1, p2 = (np.array(p, float) for p in (p0, p1, p2))
+    return [tuple((1 - u) ** 2 * p0 + 2 * (1 - u) * u * p1 + u ** 2 * p2)
+            for u in np.linspace(0, 1, n)]
+
+
+def fluff(s, pts, r, color, shade, seed=1):
+    """Fluffy white fur: overlapping puffs along a line of points."""
+    rng = np.random.default_rng(seed)
+    for (x, y) in pts:
+        s.circle((x + rng.uniform(-3, 3), y + rng.uniform(-3, 3) + r * 0.15),
+                 r * rng.uniform(0.9, 1.1), shade)
+    for (x, y) in pts:
+        s.circle((x + rng.uniform(-3, 3), y + rng.uniform(-3, 3)),
+                 r * rng.uniform(0.75, 0.95), color)
+
+
+def draw_santa_hat():
+    """Red Santa hat flopping to one side, white fur brim and pom-pom."""
+    s = Sprite(410, 350, anchor=(160, 300), lift=1.2)
+    red, dark, light = (40, 30, 205), (30, 20, 150), (90, 80, 240)
+    white, shade = (248, 248, 250), (205, 205, 215)
+    body = (bezier((40, 290), (60, 50), (250, 45)) + bezier((250, 45), (350, 60), (350, 200))
+            + bezier((325, 205), (300, 95), (280, 290)))
+    s.poly([body], red)
+    s.poly([bezier((250, 70), (325, 75), (340, 195)) + bezier((322, 200), (305, 110), (235, 85))],
+           dark)  # the fold where it flops over
+    s.poly([thick_curve((85, 270), (85, 110), (200, 62), 22, 6)], light)
+    fluff(s, [(x, 297) for x in range(48, 280, 16)], 27, white, shade, seed=3)
+    fluff(s, [(348 + 14 * math.cos(a), 210 + 14 * math.sin(a))
+              for a in np.linspace(0, 2 * math.pi, 7)], 24, white, shade, seed=4)
+    return s
+
+
+def draw_beard():
+    """Big curly Santa beard and moustache, worn under the nose. The mouth
+    shows through a gap."""
+    s = Sprite(300, 300, anchor=(150, 30), lift=0.0, mode="face")
+    white, shade, curl = (245, 245, 248), (200, 200, 210), (222, 222, 228)
+    outline = [(42, 22), (60, 22), (76, 64), (224, 64), (240, 22), (258, 22), (282, 120),
+               (262, 205), (205, 262), (150, 282), (95, 262), (38, 205), (18, 120)]
+    s.poly([outline], white)
+    edge = []  # curly edge: puffs all round, except the top hidden by the moustache
+    for i, (p, q) in enumerate(zip(outline, outline[1:] + outline[:1])):
+        if i == 2:
+            continue
+        n = max(2, int(math.hypot(q[0] - p[0], q[1] - p[1]) / 16))
+        edge += [(p[0] + (q[0] - p[0]) * u, p[1] + (q[1] - p[1]) * u)
+                 for u in np.linspace(0, 1, n, endpoint=False)]
+    fluff(s, edge, 16, white, shade, seed=5)
+    rng = np.random.default_rng(7)
+    for _ in range(40):  # curls
+        x, y = rng.uniform(50, 250), rng.uniform(115, 250)
+        if cv2.pointPolygonTest(np.array(outline, np.float32), (x, y), True) > 16:
+            cv2.ellipse(s.bgr, (int(x), int(y)), (9, 6), rng.uniform(0, 180), 20, 250,
+                        curl, 2, cv2.LINE_AA)
+    cv2.ellipse(s.a, (150, 100), (30, 13), 0, 0, 360, 0, -1, cv2.LINE_AA)  # mouth gap
+    for sgn in (-1, 1):  # moustache: two big curling lobes with a shadow
+        x = lambda v: 150 + sgn * v
+        lobe = lambda dy: (bezier((x(0), 50 + dy), (x(45), 30 + dy), (x(92), 58 + dy))
+                           + bezier((x(92), 58 + dy), (x(118), 68 + dy), (x(112), 40 + dy))
+                           + bezier((x(112), 40 + dy), (x(100), 100 + dy), (x(0), 82 + dy)))
+        s.poly([lobe(5)], shade)
+        s.poly([lobe(0)], white)
+        cv2.polylines(s.bgr, [np.array(bezier((x(10), 66), (x(50), 56), (x(90), 70)),
+                                       np.int32)], False, curl, 2, cv2.LINE_AA)
+    s.line((150, 52), (150, 80), shade, 3)
+    return s
+
+
+def draw_nose():
+    """Rudolph's shiny red nose, with a glow."""
+    s = Sprite(130, 130, anchor=(65, 65), lift=0.0, mode="face")
+    s.glow(lambda m: cv2.circle(m, (65, 65), 34, 255, -1, cv2.LINE_AA), (60, 60, 255), 9, 0.8)
+    s.circle((65, 65), 27, (20, 20, 160))
+    s.circle((65, 64), 25, (35, 35, 225))
+    s.ellipse((56, 54), (10, 7), (200, 200, 255), angle=-30)
+    s.circle((53, 52), 3, (255, 255, 255))
+    return s
+
+
+def draw_antlers():
+    """Reindeer antlers and furry ears on a headband."""
+    s = Sprite(500, 340, anchor=(250, 300), lift=1.3)
+    antler, shadow = (110, 160, 205), (70, 110, 150)
+    fur, inner, band = (45, 80, 135), (150, 165, 230), (35, 55, 95)
+    for sgn in (-1, 1):
+        x = lambda v: 250 + sgn * v
+        s.ellipse((x(162), 270), (58, 24), fur, angle=-22 * sgn)  # ear
+        s.ellipse((x(168), 268), (38, 12), inner, angle=-22 * sgn)
+        tines = [((x(70), 268), (x(95), 150), (x(185), 45), 34, 13),
+                 ((x(90), 180), (x(52), 130), (x(58), 75), 18, 9),
+                 ((x(115), 125), (x(105), 75), (x(130), 32), 16, 8),
+                 ((x(150), 85), (x(200), 82), (x(232), 100), 14, 7)]
+        for col, off in ((shadow, 4), (antler, 0)):
+            for p0, p1, p2, w0, w1 in tines:
+                sh = lambda p: (p[0] + off, p[1] + off)
+                s.poly([thick_curve(sh(p0), sh(p1), sh(p2), w0, w1)], col)
+                s.circle(sh(p2), w1 // 2, col)
+    cv2.ellipse(s.bgr, (250, 320), (140, 70), 0, 180, 360, band, 12, cv2.LINE_AA)
+    cv2.ellipse(s.a, (250, 320), (140, 70), 0, 180, 360, 255, 12, cv2.LINE_AA)
+    return s
+
+
+def draw_elf():
+    """Green elf hat with a curly tip, a jingle bell and a pointed red collar."""
+    s = Sprite(380, 420, anchor=(155, 360), lift=1.1)
+    green, dark, light = (50, 140, 30), (30, 95, 20), (90, 190, 70)
+    red, gold, gold_dk = (40, 35, 200), (30, 200, 250), (20, 140, 200)
+    body = (bezier((40, 345), (85, 130), (235, 60)) + bezier((235, 60), (300, 20), (330, 70))
+            + bezier((330, 70), (300, 55), (255, 95)) + bezier((255, 95), (250, 220), (270, 345)))
+    s.poly([body], green)
+    s.poly([bezier((255, 95), (250, 220), (270, 345)) + [(240, 345)]
+            + bezier((238, 345), (225, 200), (245, 100))], dark)
+    s.poly([thick_curve((80, 320), (95, 170), (200, 85), 20, 5)], light)
+    collar = [(30, 330), (280, 330)]
+    xs = np.linspace(280, 30, 9)
+    for i, x in enumerate(xs):
+        collar.append((x, 400 if i % 2 else 362))
+    s.poly([collar], red)
+    s.outline(collar, (25, 20, 140), 3)
+    for i in range(1, 8, 2):  # little white bobbles on the collar points
+        s.circle((xs[i], 398), 8, (250, 250, 250))
+    s.circle((334, 84), 20, gold_dk)
+    s.circle((332, 82), 18, gold)
+    s.line((322, 92), (342, 92), gold_dk, 3)
+    s.circle((326, 76), 4, (220, 255, 255))
+    return s
+
+
+def draw_star():
+    """A glowing golden Christmas star bobbing on a spring above the head."""
+    s = Sprite(300, 380, anchor=(150, 340), lift=1.3)
+    gold, gold_dk, gold_lt = (30, 200, 255), (10, 140, 220), (150, 245, 255)
+    star = star_points((150, 115), 78, 33)
+    s.glow(lambda m: cv2.fillPoly(m, [np.array(star_points((150, 115), 95, 50), np.int32)],
+                                  255, cv2.LINE_AA), (100, 235, 255), 12, 0.75)
+    cv2.ellipse(s.bgr, (150, 380), (135, 70), 0, 180, 360, (40, 35, 190), 12, cv2.LINE_AA)
+    cv2.ellipse(s.a, (150, 380), (135, 70), 0, 180, 360, 255, 12, cv2.LINE_AA)
+    spring = [(150 + (9 if i % 2 else -9) * (0 < i < 13), 312 - 10 * i) for i in range(14)]
+    cv2.polylines(s.bgr, [np.array(spring, np.int32)], False, (200, 200, 205), 5, cv2.LINE_AA)
+    cv2.polylines(s.a, [np.array(spring, np.int32)], False, 255, 5, cv2.LINE_AA)
+    s.poly([star], gold)
+    s.outline(star, gold_dk, 4)
+    s.poly([star_points((150, 115), 42, 18)], gold_lt)
+    for (x, y), r in (((60, 45), 14), ((245, 60), 11), ((235, 185), 9), ((55, 175), 8)):
+        s.poly([star_points((x, y), r, r * 0.3, n=4, rot=0)], (255, 255, 255))
+    return s
+
+
+def draw_tree():
+    """Little Christmas tree: the icon for the Christmas set button."""
+    s = Sprite(200, 240, anchor=(100, 230), lift=1.0)
+    s.poly([[(85, 200), (115, 200), (115, 235), (85, 235)]], (30, 60, 110))
+    for y0, half in ((205, 90), (150, 70), (100, 50)):
+        s.poly([[(100 - half, y0), (100 + half, y0), (100, y0 - 85)]], (40, 140, 30))
+    for (x, y), c in (((70, 185), (40, 40, 220)), ((128, 160), (30, 200, 250)),
+                      ((90, 130), (220, 120, 40)), ((115, 95), (40, 40, 220)),
+                      ((140, 195), (200, 80, 200))):
+        s.circle((x, y), 9, c)
+    s.poly([star_points((100, 22), 22, 9)], (30, 200, 255))
+    return s
+
+
 def load_png_hat(path):
     img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     if img is None:
@@ -761,56 +956,92 @@ def load_png_hat(path):
     return s
 
 
-class HatBook:
-    """All the hat choices, as ready-to-paste BGRA images."""
+def season_theme(today=None):
+    """Christmas set from December 1st to January 6th, everyday hats otherwise."""
+    t = today or time.localtime()
+    return "christmas" if t.tm_mon == 12 or (t.tm_mon == 1 and t.tm_mday <= 6) else "everyday"
 
-    def __init__(self):
-        self.styles = [("party", "Party"), ("cowboy", "Cowboy"), ("crown", "Crown"),
-                       ("tophat", "Top hat"), ("wizard", "Wizard"), ("goggles", "Goggles"),
-                       ("horns", "Horns"), ("catears", "Cat ears")]
-        self.sprites = {("party", i): draw_party(c) for i, c in enumerate(PARTY_COLORS)}
-        self.sprites[("cowboy", 0)] = draw_cowboy()
-        self.sprites[("crown", 0)] = draw_crown()
-        self.sprites[("tophat", 0)] = draw_tophat()
-        self.sprites[("wizard", 0)] = draw_wizard()
-        self.sprites[("goggles", 0)] = draw_goggles()
-        self.sprites[("horns", 0)] = draw_horns()
-        self.sprites[("catears", 0)] = draw_catears()
-        for path in sorted(glob.glob(os.path.join(HERE, "hats", "*.png"))):
-            s = load_png_hat(path)
-            if s is not None:
+
+class HatBook:
+    """All the hat choices, as lists of ready-to-paste BGRA layers, in two sets
+    (themes): everyday hats and Christmas. "mix" picks from the current set."""
+    THEME_LABELS = {"everyday": "Hats", "christmas": "Xmas"}
+
+    def __init__(self, theme="everyday"):
+        self.theme = theme
+        L = {("party", i): [draw_party(c).layer()] for i, c in enumerate(PARTY_COLORS)}
+        for key, fn in (("cowboy", draw_cowboy), ("crown", draw_crown),
+                        ("tophat", draw_tophat), ("wizard", draw_wizard),
+                        ("goggles", draw_goggles), ("horns", draw_horns),
+                        ("catears", draw_catears), ("elf", draw_elf), ("star", draw_star)):
+            L[(key, 0)] = [fn().layer()]
+        santa_hat, beard = draw_santa_hat().layer(), draw_beard().layer()
+        L[("reindeer", 0)] = [draw_nose().layer(), draw_antlers().layer()]
+        L[("santa", 0)] = [beard, santa_hat]
+        L[("santahat", 0)] = [santa_hat]
+        L[("beard", 0)] = [beard]
+        self.layers = L
+        self.themed = {
+            "everyday": [("party", "Party"), ("cowboy", "Cowboy"), ("crown", "Crown"),
+                         ("tophat", "Top hat"), ("wizard", "Wizard"), ("goggles", "Goggles"),
+                         ("horns", "Horns"), ("catears", "Cat ears")],
+            "christmas": [("reindeer", "Reindeer"), ("santa", "Santa"),
+                          ("santahat", "Santa hat"), ("beard", "Beard"), ("elf", "Elf"),
+                          ("star", "Star")],
+        }
+        for theme, folder in (("everyday", "hats"), ("christmas", os.path.join("hats", "christmas"))):
+            for path in sorted(glob.glob(os.path.join(HERE, folder, "*.png"))):
                 key = os.path.splitext(os.path.basename(path))[0].lower()
-                self.sprites[(key, 0)] = s
-                self.styles.append((key, key[:9]))
-        self.styles.append(("mix", "Mix"))
-        self.cache = {k: (v.bgra(), v.anchor, v.lift, v.on_eyes)
-                      for k, v in self.sprites.items()}
+                sp = load_png_hat(path)
+                if sp is not None and key != "mix" and (key, 0) not in L:
+                    L[(key, 0)] = [sp.layer()]
+                    self.themed[theme].append((key, key[:9]))
+        self.previews = {}
+        self.icons = {"everyday": render_preview(L[("party", 0)]),
+                      "christmas": render_preview([draw_tree().layer()])}
+
+    @property
+    def styles(self):
+        return self.themed[self.theme] + [("mix", "Mix")]
 
     def names(self):
         return [k for k, _ in self.styles]
 
+    def theme_of(self, key):
+        for theme, styles in self.themed.items():
+            if key in (k for k, _ in styles):
+                return theme
+        return None
+
     def get(self, style, track_id):
         if style == "mix":
-            real = [k for k, _ in self.styles if k != "mix"]
+            real = [k for k, _ in self.themed[self.theme]]
             style = real[track_id % len(real)]
         if style == "party":
-            return self.cache[("party", track_id % len(PARTY_COLORS))]
-        return self.cache[(style, 0)]
+            return self.layers[("party", track_id % len(PARTY_COLORS))]
+        return self.layers[(style, 0)]
 
-    def thumbnail(self, style, size):
-        img = self.get("party" if style == "mix" else style, 0)[0]
-        if style == "mix":  # show two hats side by side
-            img2 = self.get("cowboy", 0)[0]
-            h = max(img.shape[0], img2.shape[0])
+    def preview(self, style):
+        if style not in self.previews:
+            self.previews[style] = render_preview(self.get(style, 0))
+        return self.previews[style]
+
+    def thumbnail(self, style, size, img=None):
+        if img is None and style == "mix":  # show two hats side by side
+            a, b = (self.preview(k) for k, _ in self.themed[self.theme][:2])
+            h = max(a.shape[0], b.shape[0])
             pad = lambda im: np.pad(im, ((h - im.shape[0], 0), (0, 0), (0, 0)))
-            img = np.hstack([pad(img), pad(img2)])
+            img = np.hstack([pad(a), pad(b)])
+        elif img is None:
+            img = self.preview(style)
         k = min(size[0] / img.shape[1], size[1] / img.shape[0])
         return cv2.resize(img, (max(1, int(img.shape[1] * k)), max(1, int(img.shape[0] * k))),
                           interpolation=cv2.INTER_AREA)
 
 
 def paste_bgra(dst, src, M):
-    """Alpha-blend src (BGRA) into dst through the affine map M, touching only its patch."""
+    """Alpha-blend src (BGRA) into dst (BGR, or BGRA) through the affine map M,
+    touching only its patch."""
     h, w = src.shape[:2]
     corners = np.array([[0, 0, 1], [w, 0, 1], [0, h, 1], [w, h, 1]], float) @ M.T
     x0, y0 = np.floor(corners.min(0)).astype(int)
@@ -826,28 +1057,81 @@ def paste_bgra(dst, src, M):
                            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
     a = patch[:, :, 3:4].astype(np.float32) * (1 / 255)
     roi = dst[y0:y1, x0:x1]
+    if dst.shape[2] == 4:  # "over" onto a transparent canvas (toolbar previews)
+        da = roi[:, :, 3:4].astype(np.float32) * (1 / 255)
+        oa = a + da * (1 - a)
+        rgb = (patch[:, :, :3] * a + roi[:, :, :3] * (da * (1 - a))) / np.maximum(oa, 1e-6)
+        roi[:] = np.dstack([rgb, oa * 255]).astype(np.uint8)
+        return
     roi[:] = (roi * (1 - a) + patch[:, :, :3] * a).astype(np.uint8)
 
 
-def draw_hat(frame, track, sprite):
-    img, (ax, ay), lift, on_eyes = sprite
+def draw_hat(frame, track, layers):
     d, ang = track["d"], track["ang"]
     up = np.array([math.sin(ang), -math.cos(ang)])
-    base = np.array([track["cx"], track["cy"]])
-    sx = 1.0
-    if on_eyes:
-        # Eyewear needs visible eyes: skip it for faces turned away or seen side-on,
-        # and squeeze it sideways as the head turns.
-        frontal = track.get("frontal", 1.0)
-        if track.get("via") == "template" or track.get("kind") == "body" or frontal < 0.45:
-            return
-        base = base + np.array([track.get("eox", 0.0), track.get("eoy", 0.0)]) * d
-        sx = frontal
-    target = base + up * lift * d
     k, c, sn = d / 100.0, math.cos(ang), math.sin(ang)
-    A = np.array([[c, -sn], [sn, c]]) @ np.diag([k * sx, k])
-    M = np.hstack([A, (target - A @ np.array([ax, ay], float))[:, None]])
-    paste_bgra(frame, img, M)
+    for img, (ax, ay), lift, mode in layers:
+        base = np.array([track["cx"], track["cy"]])
+        sx = 1.0
+        if mode != "head":
+            # Eyewear, noses and beards need a visible face: skip them for faces
+            # turned away or seen side-on, and squeeze them sideways as the head turns.
+            frontal = track.get("frontal", 1.0)
+            if track.get("via") == "template" or track.get("kind") == "body" or frontal < 0.45:
+                continue
+            if mode == "eyes":
+                base = base + np.array([track.get("eox", 0.0), track.get("eoy", 0.0)]) * d
+                sx = frontal
+            else:  # "face": hung from the tip of the nose
+                base = base + np.array([track.get("nox", 0.0), track.get("noy", 0.7)]) * d
+                sx = 0.5 + 0.5 * frontal
+        target = base + up * lift * d
+        A = np.array([[c, -sn], [sn, c]]) @ np.diag([k * sx, k])
+        M = np.hstack([A, (target - A @ np.array([ax, ay], float))[:, None]])
+        paste_bgra(frame, img, M)
+
+
+def render_preview(layers):
+    """A hat's layers worn by an invisible face, as one trimmed BGRA image."""
+    canvas = np.zeros((1000, 1000, 4), np.uint8)
+    face = dict(cx=500, cy=560, d=100, ang=0.0, frontal=1.0, eox=0.0, eoy=0.0,
+                nox=0.0, noy=0.65, kind="face", via="face")
+    draw_hat(canvas, face, layers)
+    ys, xs = np.nonzero(canvas[:, :, 3] > 20)
+    return canvas[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+class Snow:
+    """Falling snowflakes over the video (Christmas set)."""
+
+    def __init__(self, n=160, seed=0):
+        rng = np.random.default_rng(seed)
+        self.rng = rng
+        self.pos = rng.random((n, 2))             # x, y as fractions of the frame
+        self.speed = rng.uniform(0.05, 0.16, n)   # frame heights per second
+        self.size = rng.choice([1.0, 1.5, 2.0, 2.5, 3.2], n, p=[.3, .3, .2, .12, .08])
+        self.phase = rng.uniform(0, 2 * math.pi, n)
+        self.t = None
+
+    def draw(self, frame, now):
+        dt = 0.0 if self.t is None else min(0.2, max(0.0, now - self.t))
+        self.t = now
+        self.pos[:, 1] += self.speed * (0.6 + 0.2 * self.size) * dt
+        fell = self.pos[:, 1] > 1.02
+        self.pos[fell, 1] -= 1.04
+        self.pos[fell, 0] = self.rng.random(int(fell.sum()))
+        h, w = frame.shape[:2]
+        k = w / 640
+        xs = (self.pos[:, 0] + 0.012 * np.sin(now * 1.3 + self.phase)) * w
+        ys = self.pos[:, 1] * h
+        # Flakes drawn into a mask and softened, so tiny ones are round dots
+        mask = np.zeros((h, w), np.uint8)
+        for x, y, r in zip(xs, ys, self.size):
+            cv2.circle(mask, (int(x * 4), int(y * 4)), int(r * k * 4), 255, -1,
+                       cv2.LINE_AA, shift=2)
+        mask = cv2.GaussianBlur(mask, (0, 0), 0.6 * k + 0.3)
+        a = mask.astype(np.float32)[:, :, None] * (0.9 / 255)
+        frame[:] = (frame * (1 - a) + 255 * a).astype(np.uint8)
 
 
 # --------------------------------------------------------------------------
@@ -855,8 +1139,16 @@ def draw_hat(frame, track, sprite):
 # --------------------------------------------------------------------------
 
 class Toolbar:
+    """The first button switches between the everyday and Christmas sets; the
+    rest pick a hat from the current set."""
+    COLORS = {"everyday": dict(bg=(45, 45, 45), sel=(90, 160, 60), edge=(110, 110, 110),
+                               switch=(75, 75, 75)),
+              "christmas": dict(bg=(30, 62, 22), sel=(45, 40, 190), edge=(60, 175, 215),
+                                switch=(45, 100, 35))}
+
     def __init__(self, book, current):
         self.book, self.current = book, current
+        self.last = {book.theme: current}  # each set remembers its last pick
         self.size, self.img = (0, 0), None
 
     @staticmethod
@@ -864,21 +1156,43 @@ class Toolbar:
         """Toolbar height: 58 px normally, bigger on big/fullscreen windows."""
         return int(min(110, max(58, window_h * 0.075)))
 
+    def other_theme(self):
+        return "everyday" if self.book.theme == "christmas" else "christmas"
+
     def render(self, width, height):
-        names = self.book.names()
-        bw = width / len(names)
+        theme = self.book.theme
+        col = self.COLORS[theme]
+        other = self.other_theme()
+        buttons = [("@switch", HatBook.THEME_LABELS[other])] + self.book.styles
+        bw = width / len(buttons)
         k = height / 58.0
-        bar = np.full((height, width, 3), 45, np.uint8)
-        thumb_h = int(30 * k)
-        for i, (key, label) in enumerate(self.book.styles):
+        bar = np.full((height, width, 3), col["bg"], np.uint8)
+        if theme == "christmas":  # candy-cane stripe along the top
+            sh = max(3, int(3 * k))
+            for x in range(-sh * 4, width, sh * 4):
+                cv2.fillPoly(bar, [np.array([(x, 0), (x + sh * 2, 0), (x + sh * 3, sh),
+                                             (x + sh, sh)], np.int32)], (40, 40, 210))
+                cv2.fillPoly(bar, [np.array([(x + sh * 2, 0), (x + sh * 4, 0),
+                                             (x + sh * 5, sh), (x + sh * 3, sh)], np.int32)],
+                             (245, 245, 245))
+        top = int(4 * k) if theme == "christmas" else 0
+        thumb_h = int(30 * k) - top // 2
+        for i, (key, label) in enumerate(buttons):
             x0, x1 = int(i * bw), int((i + 1) * bw)
-            if key == self.current:
-                cv2.rectangle(bar, (x0 + 2, 2), (x1 - 3, height - 3), (90, 160, 60), -1)
-            cv2.rectangle(bar, (x0 + 2, 2), (x1 - 3, height - 3), (110, 110, 110), 1)
-            th = self.book.thumbnail(key, (int(bw) - 10, thumb_h))
-            tx, ty = x0 + (x1 - x0 - th.shape[1]) // 2, int(5 * k) + (thumb_h - th.shape[0])
+            if i == 0:
+                cv2.rectangle(bar, (x0 + 2, top + 2), (x1 - 3, height - 3), col["switch"], -1)
+                th = self.book.thumbnail(None, (int(bw) - 10, thumb_h),
+                                         img=self.book.icons[other])
+                text = f"t {label}" if bw >= 70 else label
+            else:
+                if key == self.current:
+                    cv2.rectangle(bar, (x0 + 2, top + 2), (x1 - 3, height - 3), col["sel"], -1)
+                th = self.book.thumbnail(key, (int(bw) - 10, thumb_h))
+                text = f"{i} {label}" if bw >= 70 and i <= 9 else label
+            cv2.rectangle(bar, (x0 + 2, top + 2), (x1 - 3, height - 3), col["edge"], 1)
+            tx = x0 + (x1 - x0 - th.shape[1]) // 2
+            ty = top + int(5 * k) + (thumb_h - th.shape[0])
             paste_bgra(bar, th, np.array([[1, 0, tx], [0, 1, ty]], float))
-            text = f"{i + 1} {label}" if bw >= 70 else label
             fs = 0.45 * k
             tw = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)[0][0]
             fs = min(fs, fs * (bw - 8) / max(1, tw))  # shrink to fit the button
@@ -899,10 +1213,23 @@ class Toolbar:
             self.img = None
             print("Hat:", key)
 
+    def set_theme(self, theme):
+        if theme == self.book.theme:
+            return
+        self.last[self.book.theme] = self.current
+        self.book.theme = theme
+        self.current = self.last.get(theme, self.book.names()[0])
+        self.img = None
+        print(f"Set: {theme}, hat: {self.current}")
+
     def click(self, x):
         names = self.book.names()
         if self.size[0]:
-            self.select(names[min(len(names) - 1, int(x * len(names) / self.size[0]))])
+            i = min(len(names), int(x * (len(names) + 1) / self.size[0]))
+            if i == 0:
+                self.set_theme(self.other_theme())
+            else:
+                self.select(names[i - 1])
 
 
 def compose_view(frame, toolbar, W, H):
@@ -928,9 +1255,15 @@ def compose_view(frame, toolbar, W, H):
 def main():
     args = parse_args()
     book = HatBook()
-    hat = args.hat.lower()
-    if hat not in book.names():
-        raise SystemExit(f"Unknown hat '{args.hat}'. Choices: {', '.join(book.names())}")
+    book.theme = season_theme() if args.theme == "auto" else args.theme
+    hat = (args.hat or "").lower()
+    if hat and hat != "mix":
+        if book.theme_of(hat) is None:
+            choices = [k for st in book.themed.values() for k, _ in st] + ["mix"]
+            raise SystemExit(f"Unknown hat '{args.hat}'. Choices: {', '.join(choices)}")
+        book.theme = book.theme_of(hat)
+    hat = hat or book.names()[0]
+    snow, snow_on = Snow(), not args.no_snow
 
     face_det = make_face_detector(args)
     body_det = BodyDetector() if args.bodies else None
@@ -965,7 +1298,7 @@ def main():
 
     last_save, fps, t_prev, seq, det_id = 0.0, 0.0, time.time(), 0, 0
     print("Running. " + ("Saving frames to " + args.outdir if headless
-                         else "Click a hat or press 1-9, f = fullscreen, q to quit."))
+                         else "Click a hat or press 1-9, t = Christmas/everyday, f = fullscreen, q to quit."))
     try:
         while True:
             frame, new_seq = grabber.wait_newer(seq, timeout=1.0)
@@ -1000,6 +1333,8 @@ def main():
                     cv2.circle(frame, (int(t["cx"]), int(t["cy"])), 2, col, -1)
             for t in tracker.visible(now):
                 draw_hat(frame, t, book.get(toolbar.current, t["id"]))
+            if snow_on and book.theme == "christmas":
+                snow.draw(frame, now)
 
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
@@ -1047,6 +1382,10 @@ def main():
                     toolbar.select(names[key - ord("1")])
                 elif key == ord("h"):
                     toolbar.select(names[(names.index(toolbar.current) + 1) % len(names)])
+                elif key == ord("t"):
+                    toolbar.set_theme(toolbar.other_theme())
+                elif key == ord("n"):
+                    snow_on = not snow_on
                 elif key == ord("d"):
                     show_debug = not show_debug
                 elif key == ord("s"):
