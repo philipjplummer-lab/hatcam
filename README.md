@@ -11,3 +11,9 @@ Santa hat, beard, elf hat, Christmas star, and mix, with falling snow.
 Press `t` (or click the first toolbar button) to switch between the everyday
 hats and the Christmas set, and `n` to turn the snow on or off.
 Put your own PNGs in `hats/christmas/` to add them to the Christmas set.
+
+## Setup
+    pip install --user opencv-python
+
+The distro python3-opencv only works with numpy 1.x; if pip has installed
+numpy 2 (matplotlib does), importing cv2 fails with "_ARRAY_API not found".
